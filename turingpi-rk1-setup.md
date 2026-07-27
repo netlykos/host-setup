@@ -19,14 +19,15 @@ Create an image to install on the RK1 nodes from the [talos factory](https://fac
     > - siderolabs/btrfs
     > - siderolabs/fuse3
     > - siderolabs/glibc
-    > - siderolabs/iscsi-tool
+    > - **_siderolabs/iscsi-tools_** needed for [Longhorn](https://docs.siderolabs.com/kubernetes-guides/csi/longhorn)
     > - siderolabs/nfs-utils
     > - siderolabs/nfsd
     > - siderolabs/nfsrahead
     > - siderolabs/nvme-cli
     > - siderolabs/rockchip-rknn
-    > - siderolabs/util-linux-tools
-    > **NOTE:** There are issues with zfs on arm, do no select this.
+    > - **_siderolabs/util-linux-tools_** Needed for [Longhorn](https://docs.siderolabs.com/kubernetes-guides/csi/longhorn)\
+    > \
+    > **NOTE:** There are issues with zfs booting up on RK1, not selected for the moment.
 5) Download the image file created. E.g. ``curl -LO <url>``.
 
 ### Install Talos on Turing RK1 nodes
@@ -42,7 +43,7 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
 1) Power down all the nodes: ``tpi power off``
 2) Verify nodes are powered down: ``tpi power status``
 3) Install the image on each node: ``for n in 1 2 3 4; do tpi flash -i metal-arm64.raw.xz -n ${n} && echo "Completed flashing on node ${n}"; done``
-4) View the OS startup logs to identify the IPs for the nodes. This can be done using ``tpi uart``or by logging into the BMC and using ``picocom`` (which supports interaction). Alternatively the IPs for the nodes can be pre-configured (because the DHCP server is assigning known IPs) based on the MAC address. Power on the nodes using ``tpi power on``, check the status of the nodes using ``tpi power status``.
+4) View the OS startup logs to identify the IPs for the nodes. This can be done using ``tpi uart``or by logging into the BMC and using ``picocom`` (which supports interaction). Alternatively the IPs for the nodes can be pre-configured (by having the DHCP server is assigning known IPs) based on the MAC address. Power on the nodes using ``tpi power on``, check the status of the nodes using ``tpi power status``.
 
     ```sh
     # To view the OS startup log using tpi uart
@@ -54,7 +55,7 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
     tpi power status
     ```
 
-    > **NOTE:** If node 1 does not boot up, or if no logs show up - run the command ``tpi advanced normal --node 1``
+    > **NOTE:** For node 1, if it does not boot up, or if no log messages are visible  - run the command ``tpi advanced normal --node 1``
 
 ## Configure K8s on Talos
 
@@ -75,9 +76,9 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
     export CLUSTER_DNS_NAME=xxx.xxx.xxx
     ```
 
-    > **Note:** For my 4 node *sandbox* cluster, I configured 2 nodes as the control plane and 2 nodes as workers. Additionally I will allow scheduling of workloads other than the Kubernetes control plane on the control pl ane nodes. This requires creating a configuration file as documented on [xphyr.net](https://xphyr.net/post/kubernetes_using_turingpi_talos_and_rk1/#creating-a-config-file) e.g. ``local-cluster/control-plane-patch.yaml``. The contents of the file is documented below for convenience. This configuration also specifies the virtual IP that will be shared across the control nodes, the install disk for the OS and the mount disk for longhorn. Change as necessary after confirming the values (e.g. install disk, nvme disk, interface, etc).
+    > **Note:** For my 4 node *sandbox* cluster, I configured 2 nodes as the control plane and 2 nodes as workers. I will also allow scheduling of workloads other than the Kubernetes control plane on the control plane nodes. This requires creating a configuration file as documented on [xphyr.net](https://xphyr.net/post/kubernetes_using_turingpi_talos_and_rk1/#creating-a-config-file) e.g. ``local-cluster/control-plane-patch.yaml``. The contents of the file is documented below for convenience. This configuration also specifies the virtual IP that will be shared across the control nodes, the install disk for the OS and the mount disk for Longhorn. Change as necessary after confirming the values (e.g. install disk, nvme disk, interface, etc).
 
-    ```yaml
+    ```control-plane-patch.yaml
     machine:
       kubelet:
         extraArgs:
@@ -101,9 +102,9 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
           - https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
     ```
 
-    Similar to the ``local-cluster/control-plane-patch.yaml``create a ``worker-patch.yaml`` to specify any extra configurations.
+    Similar to the ``local-cluster/control-plane-patch.yaml``create a ``worker-patch.yaml`` to specify any extra configuration(s).
 
-    ```yaml
+    ```worker-patch.yaml
     machine:
       kubelet:
         extraArgs:
@@ -144,10 +145,10 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
       ${CLUSTER_NAME} https://${CLUSTER_VIP}:6443 \
       --with-secrets local-cluster/secrets.yaml \
       --config-patch-control-plane @local-cluster/control-plane-patch.yaml \
-      --config-patch-worker @local-cluster/worker-patch.yaml \
+      --config-patch-worker        @local-cluster/worker-patch.yaml \
       --dns-domain ${CLUSTER_DNS_DOMAIN} \
       --output local-cluster \
-      --additional-sans $(echo ${CONTROL_PLANE_IPS[@]} ${WORKER_IPS[@]} | tr -s ' ' ',')
+      --additional-sans $(echo ${CONTROL_PLANE_IPS[@]} ${WORKER_IPS[@]} ${CLUSTER_VIP} | tr -s ' ' ',')
     ```
 
     > **Note:** After generating the configuration files, review the contents of the file to ensure they are correct. E.g. the install disk is specified correctly, etc. If the content of the files are in-correct, make the necessary change(s) to the patch files, remove the
@@ -178,51 +179,25 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
       echo "=== Applying configuration to node $ip ==="
       talosctl apply-config --insecure \
         --nodes $ip \
-        --file worker.yaml
+        --file local-cluster/worker.yaml
       echo "Configuration applied to $ip"
       echo ""
     done
     ```
 
-    If this is the first 
+    If this is the first time starting up the nodes on the cluster execute the bootstrap command on the first node in the control plane ``talosctl bootstrap --nodes ${CONTROL_PLANE_IPS[0]} --endpoints ${CONTROL_PLANE_IPS[0]}``.
 
-## Work stuff
+6) Add the cluster endpoint and nodes to the cluster config file. ``talosctl config endpoint ${CLUSTER_VIP}``, ``talosctl config node ${CONTROL_PLANE_IPS[@]} ${WORKER_IPS[@]}``
 
-```sh
-for n in 1 2 3 4;
-do
-  tpi flash -i /Users/netlykos/Downloads/metal-arm64-v1.13.7.raw.xz -n ${n} \
-  && echo "Completed flashing on node ${n}"
-done
-```
+7) After applying the changes, wait for a few seconds and then check the status of the install ``talosctl health --nodes ${CLUSTER_VIP} --endpoints ${CLUSTER_VIP}``. ``talosctl dashboard``
 
-talosctl get disks --insecure --nodes ${CONTROL_PLANE_IP} ${WORKER_IPS}
+### Longhorn storage configuration
 
+tbd - next item to cover
 
-Once copied over to the BMC, login to the BMC node, then uncompress the file and flash the image to the Turing RK1 nodes. _NOTE: ensure that all the nodes are powered down_. 
+### Miscellaneous
 
-```sh
-ssh turingpi
-cd /mnt/sdcard
-xz -d telos-metal-arm64.raw.xz
-tpi power off
-tpi power status
-for node in 1 2 3 4; do echo "Working on node ${node}" && tpi flash -l -i /mnt/sdcard/telos-metal-arm64.v1.12.6.raw -n ${node} && echo "Flashed node ${node}"; done
-```
-
-After flashing the talos OS to the RK1 nodes, power on the nodes and then check the IP assigned to each node. _NOTE: wait a few seconds before checking the IP assigned to each node._
-
-```sh
-tpi power on
-tpi power status
-for node in 1 2 3 4; do echo "Checking IP for ${node}" && tpi uart -n ${node} get | grep  && echo "Flashed node ${node}"; done
-```
-
-
-
-```sh
-tpi advanced normal --node 1
-```
+The ``talosctl read`` command can be used to view information about the physical node. E.g. ``talosctl read /proc/meminfo -n xxx.xxx.xxx.xx`` will print out the memory details about the specified node. Or similarly ``talosctl read /proc/cpuinfo -n xxx.xxx.xxx.xxx``.
 
 ## Acknowledgements
 
