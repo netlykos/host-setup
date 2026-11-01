@@ -1,2 +1,3 @@
 # pi-rocky-linux-setup
-Setup for PI rockylinux
+
+Setup for PI RockyLinux

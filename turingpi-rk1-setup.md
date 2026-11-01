@@ -71,9 +71,16 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
     ```sh
     export CONTROL_PLANE_IP=(xxx.xxx.xxx.xxx xxx.xxx.xxx.xxx xxx.xxx.xxx.xxx)
     export WORKER_IPS=(xxx.xxx.xxx.xxx xxx.xxx.xxx.xxx)
+    export CLUSTER_NODES=(${CONTROL_PLANE_IPS[@]} ${WORKER_IPS[@]})
     export CLUSTER_VIP=xxx.xxx.xxx.xxx
     export CLUSTER_NAME=xxxxxxxx
     export CLUSTER_DNS_NAME=xxx.xxx.xxx
+
+    # For when upgrading, note the image hash is consistent across version. This is based on the System Extensions selected during install, the tag identifies the version.
+    export TALOS_IMAGE="factory.talos.dev/metal-installer/<unique hash for System Extensions selected during initial image configuration>:v<Talos version>"
+
+    # To be used after after configuration on the nodes
+    export TALOSCONFIG=$(find -L ${PWD} -type f -name "talosconfig")
     ```
 
     > **Note:** For my 4 node *sandbox* cluster, I configured 2 nodes as the control plane and 2 nodes as workers. I will also allow scheduling of workloads other than the Kubernetes control plane on the control plane nodes. This requires creating a configuration file as documented on [xphyr.net](https://xphyr.net/post/kubernetes_using_turingpi_talos_and_rk1/#creating-a-config-file) e.g. ``local-cluster/control-plane-patch.yaml``. The contents of the file is documented below for convenience. This configuration also specifies the virtual IP that will be shared across the control nodes, the install disk for the OS and the mount disk for Longhorn. Change as necessary after confirming the values (e.g. install disk, nvme disk, interface, etc).
@@ -91,10 +98,6 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
             ip: xxx.xxx.xxx.xxx
       install:
         disk: /dev/mmcblk0
-      disks:
-        - device: /dev/nvme0n1 # The name of the disk to use.
-          partitions:
-            - mountpoint: /var/lib/longhorn # Where to mount the partition.
     cluster:
         allowSchedulingOnControlPlanes: true
         extraManifests:
@@ -111,10 +114,6 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
           rotate-server-certificates: true
       install:
         disk: /dev/mmcblk0
-      disks:
-        - device: /dev/nvme0n1 # The name of the disk to use.
-          partitions:
-            - mountpoint: /var/lib/longhorn # Where to mount the partition.
     ```
 
     > **Note:** There is additional configuration present above that will enable the Kubernetes metrics server, which makes available the Headlamp Dashboard configured later on. Remove the ``kubelet.extraArgs`` and ``cluster.extraManifests`` sections above to skip this.
@@ -123,7 +122,7 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
 
     ```sh
     source ./local-cluster/cluster-config.env
-    for nip in "${CONTROL_PLANE_IPS[@]}" "${WORKER_IPS[@]}"; do
+    for nip in ${CLUSTER_NODES[@]}; do
       echo "Checking disks and links on ${nip}"
       talosctl get disks --insecure -n ${nip}
       talosctl get links --insecure -n ${nip}
@@ -148,10 +147,10 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
       --config-patch-worker        @local-cluster/worker-patch.yaml \
       --dns-domain ${CLUSTER_DNS_DOMAIN} \
       --output local-cluster \
-      --additional-sans $(echo ${CONTROL_PLANE_IPS[@]} ${WORKER_IPS[@]} ${CLUSTER_VIP} | tr -s ' ' ',')
+      --additional-sans $(echo ${CLUSTER_NODES[@]} ${CLUSTER_VIP} | tr -s ' ' ',')
     ```
 
-    > **Note:** After generating the configuration files, review the contents of the file to ensure they are correct. E.g. the install disk is specified correctly, etc. If the content of the files are in-correct, make the necessary change(s) to the patch files, remove the
+    > **Note:** After generating the configuration files, review the contents of the file to ensure they are correct. E.g. the install disk is specified correctly, etc. If the content of the files are in-correct, make the necessary change(s) to the patch files and re-run the command with the ``--force`` flag.
 
 5) After verifying the contents of the files, apply the configuration changes to the cluster based on the machine type. First set the ``TALOSCONFIG``variable to point to the generated ``talosconfig`` file.
 
@@ -191,13 +190,148 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
 
 7) After applying the changes, wait for a few seconds and then check the status of the install ``talosctl health --nodes ${CLUSTER_VIP} --endpoints ${CLUSTER_VIP}``. ``talosctl dashboard``
 
-### Longhorn storage configuration
+### Upgrading Talos Linux
 
-tbd - next item to cover
+Setup the variable ``TALOS_IMAGE`` with the tag version of the Talos Linux version to upgrade to.
+
+```sh
+talosctl upgrade -n ${NODE_IP} --image ${TALOS_IMAGE}
+```
+
+To upgrade Talos on all the nodes in the cluster run the command:
+
+```sh
+for ip in "${CLUSTER_NODES[@]}"; do
+  echo "=== Upgrading node $ip ==="
+  talosctl upgrade -n ${ip} --image ${TALOS_IMAGE}
+  echo ""
+done
+````
+
+### Upgrading k8s on Talos
+
+Check the Talos versions supported K8s version E.g. [For v1.14 of Talos](https://docs.siderolabs.com/talos/v1.14/getting-started/support-matrix). Change the URL as appropriate for the Talos version.
+
+Start by running the upgrade-k8s command with the ``--dry-run`` flag. Omit the ``--dry-run``flag to perform the actual update.
+
+**NOTE: The command only needs to be sent to the controller node, it will upgrade kubernetes on all the nodes in the cluster.**
+
+```sh
+talosctl --nodes ${CONTROL_PLAN_IPS[0]} upgrade-k8s --to <version> --dry-run
+```
+
+## Longhorn storage configuration
+
+We are going to install Longhorn v2 on the NVMe disks attached to the RK1 nodes. Begin by creating the ``RawVolumeConfig`` which will identify an unformatted partition on the disk and exposes it at a path for the OS (Talos). In our case, we are going to look for the nvme disks on the RK1 nodes. The below will identify the disks on the nodes configured in our cluster.
+
+```sh
+for ip in "${CLUSTER_NODES[@]}"; do
+  echo "=== Retrieving disks on node $ip ==="
+  talosctl get disks --nodes $ip | grep -E '^NODE|(^|[^[:alnum:]_])nvme([^[:alnum:]_]|$)'
+  echo ""
+done
+```
+
+Review the output of the ``talosctl disk`` command to describe the ``RawVolumeConfig`` machine configuration patch. The ``RawVolumeConfig`` describes the raw disks longhorn will use, talos leaves the partition unformatted and exposes it at the stable symlink in the pattern ``/dev/disk/by-partlabel/r-<name>``. The name attribute is based on the ``name`` as defined in the machine configuration patch file. For the RK1 nodes the longhorn configuration is described in ``longhorn-raw-disk.yaml``.
+
+```longhorn-raw-disk.yaml
+apiVersion: v1alpha1
+kind: RawVolumeConfig
+name: longhorn
+provisioning:
+  diskSelector:
+    match: disk.transport == 'nvme' && !system_disk
+  minSize: 200GiB
+  grow: true
+```
+
+Create a second machine configuration patch that reserves huge pages and loads the kernel modules required by SPDK.
+
+```longhorn-v2-engine.yaml
+apiVersion: v1alpha1
+kind: SysctlConfig
+params:
+    vm.nr_hugepages: "1024"
+---
+apiVersion: v1alpha1
+kind: KernelModuleConfig
+name: nvme_tcp
+---
+apiVersion: v1alpha1
+kind: KernelModuleConfig
+name: vfio_pci
+---
+apiVersion: v1alpha1
+kind: KernelModuleConfig
+name: uio_pci_generic
+---
+apiVersion: v1alpha1
+kind: KernelModuleConfig
+name: ublk_drv
+```
+
+Identify the worker nodes that will provide storage to Longhorn, add one entry per worker node that will provide storage to Longhorn:
+
+```sh
+for ip in "${CLUSTER_NODES[@]}"; do
+  echo "=== Retrieving disks on node $ip ==="
+  talosctl patch machineconfig -n "${ip}" \
+    --patch @longhorn-raw-disk.yaml \
+    --patch @longhorn-v2-engine.yaml
+done
+```
+
+Reboot the node(s) to apply the configuration:
+
+```sh
+for ip in "${CLUSTER_NODES[@]}"; do
+  echo "=== Rebooting node $ip ==="
+  talosctl reboot -n "$ip"
+done
+```
+
+After the nodes come back up, confirm the huge pages were allocated:
+
+```sh
+for ip in "${CLUSTER_NODES[@]}"; do
+  echo "=== Checking huge pages on node $ip ==="
+  talosctl read /proc/meminfo -n ${ip} | grep -i hugepages_total
+done
+```
+
+You should see ``HugePages_Total: 1024``. Then confirm Kubernetes is exposing the huge pages as a schedulable resource:
+
+```sh
+for k8node in $(kubectl get nodes -o jsonpath="{.items[*].metadata.name}"); do
+  echo "=== Checking huge pages on node ${k8node} ==="
+  kubectl describe node ${k8node} | grep "hugepages-2Mi:"
+done
+```
+
+You should see:
+
+```sh
+  hugepages-2Mi:      2Gi
+  hugepages-2Mi:      2Gi
+```
+
+Then confirm the raw partition was provisioned (note the r- prefix on the volume name):
+
+```sh
+DISK_VOLUME_NAME=$(grep "^name:" `find -L ${PWD} -iname "longhorn-raw-disk.yaml"` | cut -d ':' -f2 | tr -d ' ')
+for ip in "${CLUSTER_NODES[@]}"; do
+  echo "=== Checking huge pages on ip ${ip} ==="
+  talosctl get volumestatus r-${DISK_VOLUME_NAME} -n ${ip}
+done
+```
 
 ### Miscellaneous
 
 The ``talosctl read`` command can be used to view information about the physical node. E.g. ``talosctl read /proc/meminfo -n xxx.xxx.xxx.xx`` will print out the memory details about the specified node. Or similarly ``talosctl read /proc/cpuinfo -n xxx.xxx.xxx.xxx``.
+
+View the details of the nodes using kubectl (including talos version) ``kubectl get nodes -o wide``.
+
+To list the files in a directory ``talosctl list -n xxx.xxx.xxx.xxx /etc/``.  List files with details (size, permissions, timestamps) ``talosctl list -n xxx.xxx.xxx.xxx /etc/ -l``.  To list the files in a directory recursively ``talosctl list -n xxx.xxx.xxx.xxx /etc/ -r``.
 
 ## Acknowledgements
 
@@ -205,3 +339,4 @@ The ``talosctl read`` command can be used to view information about the physical
 - [https://docs.siderolabs.com/talos/v1.13/getting-started/getting-started](https://docs.siderolabs.com/talos/v1.13/getting-started/getting-started)
 - [https://hackaday.com/2024/12/09/finally-putting-the-rk1-through-its-paces/](https://hackaday.com/2024/12/09/finally-putting-the-rk1-through-its-paces/)
 - [https://piergorelli.com/blog/how-to-buld-a-desktop-kubernetescluster-with-turing-pi2-part-1/](https://piergorelli.com/blog/how-to-buld-a-desktop-kubernetescluster-with-turing-pi2-part-1/)
+- [https://docs.siderolabs.com/kubernetes-guides/csi/longhorn#v2-data-engine](https://docs.siderolabs.com/kubernetes-guides/csi/longhorn#v2-data-engine)
