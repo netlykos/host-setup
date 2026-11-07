@@ -190,6 +190,55 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
 
 7) After applying the changes, wait for a few seconds and then check the status of the install ``talosctl health --nodes ${CLUSTER_VIP} --endpoints ${CLUSTER_VIP}``. ``talosctl dashboard``
 
+### Allow scheduling on control plane nodes
+
+Allow scheduling on the control plane nodes by disabling the taint in the ``KubeNodeConfig`` entry. Create a patch file to apply against the node:
+
+```control-plane-allow-scheduling.yaml
+apiVersion: v1alpha1
+kind: KubeNodeConfig
+taints:
+  node-role.kubernetes.io/control-plane:
+    $patch: delete
+```
+
+Apply the patch on all the control plane nodes:
+
+```sh
+for ip in "${CONTROL_PLANE_IPS[@]}"; do
+  echo "=== Applying patch configuration to node $ip ==="
+  talosctl patch mc --nodes $ip \
+    --patch @./local-cluster/control-plane-allow-scheduling.yaml
+  echo "Configuration applied to $ip" && echo ""
+done
+```
+
+### Add search domains for short name resolution
+
+Create a patch file with the search domains entry.
+
+```search-domains-resolver-config.yaml
+apiVersion: v1alpha1
+kind: ResolverConfig
+searchDomains:
+  domains:
+    # look fo domains in the cluster first, then the local domain
+    - cvtcluster01.netlykos.org
+    - netlykos.org
+  disableDefault: false # optional
+```
+
+Apply the configuration to each of the nodes
+
+```sh
+for ip in "${CLUSTER_NODES[@]}"; do
+  echo "=== Applying patch configuration to node $ip ==="
+  talosctl patch mc --nodes $ip \
+    --patch @./local-cluster/search-domains-resolver-config.yaml
+  echo "Configuration applied to $ip" && echo ""
+done
+```
+
 ### Upgrading Talos Linux
 
 Setup the variable ``TALOS_IMAGE`` with the tag version of the Talos Linux version to upgrade to.
@@ -217,12 +266,18 @@ Start by running the upgrade-k8s command with the ``--dry-run`` flag. Omit the `
 **NOTE: The command only needs to be sent to the controller node, it will upgrade kubernetes on all the nodes in the cluster.**
 
 ```sh
-talosctl --nodes ${CONTROL_PLAN_IPS[0]} upgrade-k8s --to <version> --dry-run
+talosctl -n ${CLUSTER_VIP} upgrade-k8s --to <version> --dry-run
 ```
 
 ## Longhorn storage configuration
 
-We are going to install Longhorn v2 on the NVMe disks attached to the RK1 nodes. Begin by creating the ``RawVolumeConfig`` which will identify an unformatted partition on the disk and exposes it at a path for the OS (Talos). In our case, we are going to look for the nvme disks on the RK1 nodes. The below will identify the disks on the nodes configured in our cluster.
+Configuring longhorn storage is a multi-step process. It involves making the storage known to the OS, configuring Kubernetes for longhorn, installing longhorn in the Kubernetes cluster and then configuring longhorn to use the storage created in the preceding steps.
+
+For our use case, we are going to install Longhorn v2 on the NVMe disks attached to the RK1 nodes. Longhorn is going to be configured across all our nodes (including the control-plane nodes).
+
+### Making the disks known to Talos on each node
+
+Begin by creating the ``RawVolumeConfig`` which will identify an unformatted partition on the disk and exposes it at a path for the OS (Talos). In our case, we are going to look for the ``nvme`` disks on the RK1 nodes. The below will identify the disks on the nodes configured in our cluster.
 
 ```sh
 for ip in "${CLUSTER_NODES[@]}"; do
@@ -240,8 +295,10 @@ kind: RawVolumeConfig
 name: longhorn
 provisioning:
   diskSelector:
-    match: disk.transport == 'nvme' && !system_disk
-  minSize: 200GiB
+    # in our case, we specified the disk to use based on the dev path, however other CEL using the disk transport should also have worked.
+    # match: disk.transport == 'nvme' && !system_disk
+    match: disk.dev_path == "/dev/nvme0n1"
+  minSize: 500GB
   grow: true
 ```
 
@@ -270,7 +327,7 @@ kind: KernelModuleConfig
 name: ublk_drv
 ```
 
-Identify the worker nodes that will provide storage to Longhorn, add one entry per worker node that will provide storage to Longhorn:
+Identify the worker nodes that will provide storage to Longhorn, add one entry per worker node that will provide storage to Longhorn. *NOTE*, it is best to verify this step on a single node first while trailing the log for the same node. To delete the disk after configuration use ``talosctl wipe disk <disk> --drop-partition``.
 
 ```sh
 for ip in "${CLUSTER_NODES[@]}"; do
@@ -278,6 +335,15 @@ for ip in "${CLUSTER_NODES[@]}"; do
   talosctl patch machineconfig -n "${ip}" \
     --patch @longhorn-raw-disk.yaml \
     --patch @longhorn-v2-engine.yaml
+done
+```
+
+*NOTE:* if you are getting an error in the logs while trying to initialize the disk volume, it might be necessary to wipe the disk partition. This can be done using the command ``talosctl wipe disk <disk> --drop-partition -n ${ip}``. This can occur when the disks were configured during the original machine setup. Or because the disks were used with longhorn v1 configurations. In my case, I had configured the disk during the initial machine configuration and could see errors related to *insufficient disk space* in the logs for the node. Wiping the disk from Talos then allowed me to reconfigure and use the disk. Since Longhorn v1.11, block disks that already contain a filesystem or partition table are rejected to prevent data loss. A RawVolumeConfig partition is unformatted, so it is accepted as-is, no wiping required.
+
+```sh
+for ip in "${CLUSTER_NODES[@]}"; do
+  echo "=== Wiping disk on ip ${ip} ==="
+  talosctl -n ${ip} wipe disk ${disk} --drop-partition
 done
 ```
 
@@ -315,15 +381,118 @@ You should see:
   hugepages-2Mi:      2Gi
 ```
 
-Then confirm the raw partition was provisioned (note the r- prefix on the volume name):
+Then confirm the raw partition were provisioned (note the r- prefix on the volume name):
 
 ```sh
 DISK_VOLUME_NAME=$(grep "^name:" `find -L ${PWD} -iname "longhorn-raw-disk.yaml"` | cut -d ':' -f2 | tr -d ' ')
 for ip in "${CLUSTER_NODES[@]}"; do
-  echo "=== Checking huge pages on ip ${ip} ==="
+  echo "=== Checking provisioned disks on ip ${ip} ==="
   talosctl get volumestatus r-${DISK_VOLUME_NAME} -n ${ip}
 done
 ```
+
+Once the disk are in a ``ready`` PHASE, we can continue to configuring privileged pod security on the cluster. Successful completion of the above completes the Talos configuration bits.
+
+### Enabling privileged pod security in Kubernetes
+
+Longhorn requires privileged containers to manage disks and mount volumes. Talos enables the Pod Security Admission Policies by default, which blocks the privileged containers. Create the longhorn-system namespace and label it to allow privileged workloads:
+
+```sh
+kubectl create namespace longhorn-system
+kubectl label namespace longhorn-system pod-security.kubernetes.io/enforce=privileged
+```
+
+### Install Longhorn on the Kubernetes cluster
+
+Add the Longhorn Helm repository and install Longhorn with the V2 Data Engine enabled. Setting ``createDefaultDiskLabeledNodes=true`` stops Longhorn from creating a default filesystem disk on every node, so the V2 engine schedules only onto the dedicated block device you register in the next step.
+
+```sh
+helm repo add longhorn https://charts.longhorn.io && \
+helm repo update && \
+helm install longhorn longhorn/longhorn \
+  --namespace longhorn-system \
+  --set defaultSettings.v1DataEngine=false \
+  --set defaultSettings.v2DataEngine=true \
+  --set defaultSettings.createDefaultDiskLabeledNodes=true \
+  --set persistence.dataEngine=v2
+```
+
+Wait for the deployment to complete:
+
+```sh
+kubectl -n longhorn-system rollout status deploy/longhorn-driver-deployer && \
+kubectl get pods -n longhorn-system
+```
+
+### Configure longhorn to see the block-type disk on each node
+
+Enabling the V2 Data Engine does not automatically register the raw partition with Longhorn. The disk needs to be added to each Longhorn node as a block-type disk, pointing at the stable symlink created by Step 1.
+​
+Begin by adding the raw block device to each node, each Longhorn node resource is named after the Kubernetes node. For each storage node, set two things:
+
+- a ``label``: ``(node.longhorn.io/create-default-disk=config)`` tells Longhorn to build its default disk from a custom configuration instead of auto-detecting one.
+- an ``annotation``: ``(node.longhorn.io/default-disks-config)`` to point to the raw block device created in Step 1.
+
+For each storage node (in our case both the control-plane and work nodes) we need to apply the label and configuration:
+
+```sh
+LONGHORN_WORKER_NODES=$(kubectl get nodes.longhorn.io -n longhorn-system -o jsonpath="{.items[*].metadata.name}")
+for node in ${LONGHORN_WORKER_NODES[@]}; do
+  echo "Adding block-type disk to Longhorn node: $node"
+  kubectl label node "$node" \
+    node.longhorn.io/create-default-disk="config"
+  kubectl annotate node "$node" \
+    node.longhorn.io/default-disks-config='[{"name":"longhorn-v2","path":"/dev/disk/by-partlabel/r-longhorn","diskType":"block","allowScheduling":true}]'
+done
+````
+
+*NOTE:* If you wish to verify the path exists on the machine, you can run the command:
+
+```sh
+for ip in "${CLUSTER_NODES[@]}"; do
+  echo "=== Checking disk partition on ip ${ip} ===";
+  talosctl list -n ${ip} /dev/disk/by-partlabel/r-longhorn -l;
+done
+```
+
+Verify that the disks were accepted and that the V2 instance-manager pods are running:
+
+```sh
+kubectl -n longhorn-system get pods -l longhorn.io/component=instance-manager
+```
+
+Check that the Longhorn nodes are registered:
+
+```sh
+kubectl get nodes.longhorn.io -n longhorn-system
+```
+
+You should see one entry per storage node, similar to:
+
+```sh
+NAME        READY   ALLOWSCHEDULING   SCHEDULABLE   AGE
+xxxxxxxxx   True    true              True          2m
+```
+
+Each storage node should appear with ``SCHEDULABLE`` set to true. Inspect then nodes to confirm the block disk was accepted:
+
+```sh
+WORKER_NODES=$(kubectl get nodes -o jsonpath="{.items[*].metadata.name}")
+for node in ${WORKER_NODES[@]}; do
+  echo "Verifying block-type disk is associated to Longhorn node: $node"
+  kubectl -n longhorn-system get nodes.longhorn.io ${node} \
+    -o jsonpath="{.status.diskStatus['longhorn-v2'].conditions}" | jq -r
+  echo ""
+done
+```
+
+The disk’s Ready and Schedulable conditions should report status: "True". This can take a few seconds after the node is labeled and annotated, so wait a moment and re-run the command if you see status: "False".
+
+### View longhorn dashboard
+
+You can use port-forwarding to expose the longhorn frontend UI
+kubectl -n longhorn-system port-forward svc/longhorn-frontend 8080:80
+​
 
 ### Miscellaneous
 
@@ -332,6 +501,8 @@ The ``talosctl read`` command can be used to view information about the physical
 View the details of the nodes using kubectl (including talos version) ``kubectl get nodes -o wide``.
 
 To list the files in a directory ``talosctl list -n xxx.xxx.xxx.xxx /etc/``.  List files with details (size, permissions, timestamps) ``talosctl list -n xxx.xxx.xxx.xxx /etc/ -l``.  To list the files in a directory recursively ``talosctl list -n xxx.xxx.xxx.xxx /etc/ -r``.
+
+``talosctl kubeconfig -n ${CLUSTER_VIP}``
 
 ## Acknowledgements
 
