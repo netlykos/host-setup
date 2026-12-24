@@ -26,7 +26,6 @@ Create an image to install on the RK1 nodes from the [talos factory](https://fac
     > - siderolabs/nvme-cli
     > - siderolabs/rockchip-rknn
     > - *siderolabs/util-linux-tools* Needed for [Longhorn](https://docs.siderolabs.com/kubernetes-guides/csi/longhorn)\
-    > \
     > **NOTE:** There are issues with zfs booting up on RK1, not selected for the moment.
 5) Download the image file created. E.g. ``curl -LO <url>``.
 
@@ -59,8 +58,9 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
 
 ## Configure Talos on RK1
 
-1) Create the cluster configuration files to manage the configuration of the nodes in our cluster. This file will also setup the configuration file specific to a node, namely setting up the host name specific configurations. Create a file e.g.  ``local-cluster/cluster-config.env`` to manage the cluster configuration settings. In the file, set the variables which will be sourced into the shell and used with ``talosctl``:
+1) Create the cluster configuration files to manage the configuration of the nodes in our cluster. This file will also setup the configuration file specific to a node, namely setting up the host name specific configurations. Create a file e.g.  ``${CLUSTER_CONFIG_DIR}/cluster-config.env`` to manage the cluster configuration settings. In the file, set the variables which will be sourced into the shell and used with ``talosctl``:
 
+    - ``CLUSTER_CONFIG_DIR``: The directory where the cluster configuration files are stored.
     - ``CONTROL_PLANE_IPS``: IP list of the control plane nodes.
     - ``WORKER_IPS``: IP list of the worker nodes.
     - ``CLUSTER_VIP``: The virtual IP which will provide high availability that will be used to access the cluster. This will help with high availability when configuring multiple control plane nodes.
@@ -70,8 +70,7 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
 
     ```sh
     echo "Loading cluster configuration from ${BASH_SOURCE[0]}"
-    CLUSTER_CONFIG_DIR=$(dirname $(realpath ${BASH_SOURCE[0]}))
-
+    export CLUSTER_CONFIG_DIR=$(dirname $(realpath ${BASH_SOURCE[0]}))
     export CONTROL_PLANE_IPS=(x.x.x.x x.x.x.x)
     export WORKER_IPS=(x.x.x.x x.x.x.x)
     export CLUSTER_VIP=xxx.xxx.xxx.xxx
@@ -85,7 +84,7 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
     # To be used after after configuration on the nodes
     export TALOSCONFIG=$(find -L ${PWD} -type f -name "talosconfig")
 
-    # To be used when upgrading Talos
+    # To be used when upgrading Kubernetes on Talos
     export TALOS_K8S_VERSION=1.37.1
 
     # To be used to map a hostname to an IP
@@ -118,7 +117,7 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
     export ADDITIONAL_SANS=$(echo ${CLUSTER_VIP} ${CLUSTER_DNS_DOMAIN} ${CLUSTER_NODES[@]} ${hostmap[@]} | tr -s ' ' ',')
     ```
 
-    > **Note:** For my 4 node *sandbox* cluster, I configured 2 nodes as the control plane and 2 nodes as workers. I will also allow scheduling of workloads other than the Kubernetes control processes on the control plane nodes. This requires creating a configuration file as documented on [xphyr.net](https://xphyr.net/post/kubernetes_using_turingpi_talos_and_rk1/#creating-a-config-file) e.g. ``local-cluster/control-plane-patch.yaml``. The contents of the file is documented below for convenience. This configuration specifies the virtual IP that will be shared across the control nodes, the install disk for the OS. Change as necessary after confirming the values (e.g. install disk, nvme disk, interface, etc).
+    > **Note:** For my 4 node *sandbox* cluster, I configured 2 nodes as the control plane and 2 nodes as workers. I will also allow scheduling of workloads other than the Kubernetes control plane processes on the control plane nodes. This requires creating a configuration file as documented on [xphyr.net](https://xphyr.net/post/kubernetes_using_turingpi_talos_and_rk1/#creating-a-config-file) e.g. ``${CLUSTER_CONFIG_DIR}/control-plane-patch.yaml``. The contents of the file is documented below for convenience. This configuration specifies the virtual IP that will be shared across the control nodes, the install disk for the OS. Change as necessary after confirming the values (e.g. install disk, nvme disk, interface, etc).
 
     ```control-plane-patch.yaml
     machine:
@@ -130,7 +129,7 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
             ip: xxx.xxx.xxx.xxx
     ```
 
-    Similar to the ``local-cluster/control-plane-patch.yaml``create a ``worker-patch.yaml`` to specify any extra configuration(s).
+    Similar to the ``${CLUSTER_CONFIG_DIR}/control-plane-patch.yaml``create a ``worker-patch.yaml`` to specify any extra configuration(s).
 
     ```worker-patch.yaml
     machine:
@@ -142,10 +141,10 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
 
     > **Note:** The configuration file for the patch file can change in each version. Check [the latest version of the talos configuration map](https://docs.siderolabs.com/talos/v1.14/reference/configuration/document-map) for values.
 
-2) Use ``talsoctl`` to verify the hardware configuration of the nodes. Source the variables setup in the ``local-cluster/cluster-config.env``file to use to interact with the nodes. Run the ``talosctl`` command with the arguments ``get disks`` to list the disks on a node, and the arguments ``get links`` to list the interfaces on the node. E.g.
+2) Use ``talsoctl`` to verify the hardware configuration of the nodes. Source the variables setup in the ``${CLUSTER_CONFIG_DIR}/cluster-config.env``file to use to interact with the nodes. Run the ``talosctl`` command with the arguments ``get disks`` to list the disks on a node, and the arguments ``get links`` to list the interfaces on the node. E.g.
 
     ```sh
-    source ./local-cluster/cluster-config.env
+    source ${CLUSTER_CONFIG_DIR}/cluster-config.env
     for nip in ${CLUSTER_NODES[@]}; do
       echo "Checking disks and links on ${nip}"
       talosctl get disks --insecure -n ${nip}
@@ -153,12 +152,12 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
     done
     ```
 
-    > **NOTE:** verify the content(s) of the ``local-cluster/control-plane-patch.yaml`` based on the output of the ``get disks``and ``get links``commands above.
+    > **NOTE:** verify the content(s) of the ``${CLUSTER_CONFIG_DIR}/control-plane-patch.yaml`` based on the output of the ``get disks``and ``get links``commands above. Only do this if any configuration needs to be done, e.g. Static IP, install disk, etc.
 
 3) Generate the secrets bundle, this file contains the cryptographic keys, certificates, and tokens needed to secure the Talos Linux cluster.
 
     ```sh
-    talosctl gen secrets -o local-cluster/generated/secrets.yaml
+    talosctl gen secrets -o ${CLUSTER_CONFIG_DIR}/generated/secrets.yaml
     ```
 
 4) Generate the machine configuration files.
@@ -166,18 +165,18 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
     ```sh
     talosctl gen config \
       ${CLUSTER_NAME} https://${CLUSTER_VIP}:6443 \
-      --with-secrets               local-cluster/generated/secrets.yaml \
-      --config-patch               @local-cluster/search-domains-resolver-config.yaml \
-      --config-patch               @local-cluster/unattended-install-config.yaml \
-      --config-patch-control-plane @local-cluster/control-plane-patch.yaml \
-      --config-patch-control-plane @local-cluster/control-plane-allow-scheduling.yaml \
-      --config-patch-worker        @local-cluster/worker-patch.yaml \
+      --with-secrets               ${CLUSTER_CONFIG_DIR}/generated/secrets.yaml \
+      --config-patch               @${CLUSTER_CONFIG_DIR}/search-domains-resolver-config.yaml \
+      --config-patch               @${CLUSTER_CONFIG_DIR}/unattended-install-config.yaml \
+      --config-patch-control-plane @${CLUSTER_CONFIG_DIR}/control-plane-patch.yaml \
+      --config-patch-control-plane @${CLUSTER_CONFIG_DIR}/control-plane-allow-scheduling.yaml \
+      --config-patch-worker        @${CLUSTER_CONFIG_DIR}/worker-patch.yaml \
       --dns-domain ${CLUSTER_DNS_DOMAIN} \
-      --output local-cluster/generated \
+      --output ${CLUSTER_CONFIG_DIR}/generated \
       --additional-sans ${ADDITIONAL_SANS}
     ```
 
-    > **Note:** After generating the configuration files, review the contents of the file to ensure they are correct. E.g. the install disk is specified correctly, scheduling is allowed on the control panel nodes, . If the content of the files are in-correct, make the necessary change(s) to the patch files and re-run the command with the ``--force`` flag.
+    > **Note:** After generating the configuration files, review the contents of the file to ensure they are correct. E.g. the install disk is specified correctly, scheduling is allowed on the control plane nodes, . If the content of the files are in-correct, make the necessary change(s) to the patch files and re-run the command with the ``--force`` flag.
 
 5) After verifying the contents of the files, apply the configuration changes to the cluster based on the machine type. First set the ``TALOSCONFIG``variable to point to the generated ``talosconfig`` file.
 
@@ -192,8 +191,8 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
       echo "=== Applying configuration to node $ip ==="
       talosctl apply-config --insecure \
         --nodes $ip \
-        --file local-cluster/generated/controlplane.yaml \
-        --config-patch @local-cluster/hostname-config-${ip}.yaml
+        --file ${CLUSTER_CONFIG_DIR}/generated/controlplane.yaml \
+        --config-patch @${CLUSTER_CONFIG_DIR}/hostname-config-${ip}.yaml
       echo "Configuration applied to $ip"
       echo ""
     done
@@ -206,8 +205,8 @@ If the [tpi cli](https://github.com/turing-machines/tpi) is installed on your lo
       echo "=== Applying configuration to node $ip ==="
       talosctl apply-config --insecure \
         --nodes $ip \
-        --file local-cluster/generated/worker.yaml \
-        --config-patch @local-cluster/hostname-config-${ip}.yaml
+        --file ${CLUSTER_CONFIG_DIR}/generated/worker.yaml \
+        --config-patch @${CLUSTER_CONFIG_DIR}/hostname-config-${ip}.yaml
       echo "Configuration applied to $ip"
       echo ""
     done
@@ -237,7 +236,7 @@ Apply the patch on all the control plane nodes:
 for ip in "${CONTROL_PLANE_IPS[@]}"; do
   echo "=== Applying patch configuration to node $ip ==="
   talosctl patch mc --nodes $ip \
-    --patch @./local-cluster/control-plane-allow-scheduling.yaml
+    --patch @./${CLUSTER_CONFIG_DIR}/control-plane-allow-scheduling.yaml
   echo "Configuration applied to $ip" && echo ""
 done
 ```
@@ -263,7 +262,7 @@ Apply the configuration to each of the nodes
 for ip in "${CLUSTER_NODES[@]}"; do
   echo "=== Applying patch configuration to node $ip ==="
   talosctl patch mc --nodes $ip \
-    --patch @./local-cluster/search-domains-resolver-config.yaml
+    --patch @${CLUSTER_CONFIG_DIR}/search-domains-resolver-config.yaml
   echo "Configuration applied to $ip" && echo ""
 done
 ```
@@ -362,8 +361,8 @@ Identify the worker nodes that will provide storage to Longhorn, add one entry p
 for ip in "${CLUSTER_NODES[@]}"; do
   echo "=== Applying longhorn configurations on node $ip ==="
   talosctl patch mc -n "${ip}" \
-    --patch @./local-cluster/longhorn-raw-disk.yaml \
-    --patch @./local-cluster/longhorn-v2-engine.yaml
+    --patch @${CLUSTER_CONFIG_DIR}/longhorn-raw-disk.yaml \
+    --patch @${CLUSTER_CONFIG_DIR}/longhorn-v2-engine.yaml
 done
 ```
 
@@ -538,3 +537,4 @@ To list the files in a directory ``talosctl list -n xxx.xxx.xxx.xxx /etc/``.  Li
 - [https://hackaday.com/2024/12/09/finally-putting-the-rk1-through-its-paces/](https://hackaday.com/2024/12/09/finally-putting-the-rk1-through-its-paces/)
 - [https://piergorelli.com/blog/how-to-buld-a-desktop-kubernetescluster-with-turing-pi2-part-1/](https://piergorelli.com/blog/how-to-buld-a-desktop-kubernetescluster-with-turing-pi2-part-1/)
 - [https://docs.siderolabs.com/kubernetes-guides/csi/longhorn#v2-data-engine](https://docs.siderolabs.com/kubernetes-guides/csi/longhorn#v2-data-engine)
+- [https://oneuptime.com/blog/post/2026-03-03-access-files-on-a-talos-linux-node-no-ssh-shell/view](https://oneuptime.com/blog/post/2026-03-03-access-files-on-a-talos-linux-node-no-ssh-shell/view)
